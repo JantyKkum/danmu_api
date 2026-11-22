@@ -3,7 +3,8 @@ import { jsonResponse } from "../../utils/http-util.js";
 import { log } from "../../utils/log-util.js";
 import { simplized } from "../../utils/zh-util.js";
 import { convertChineseNumber, extractEpisodeTitle, extractEpisodeNumberFromTitle, extractSeasonNumberFromAnimeTitle, getExplicitSeasonNumber, stripNonTitleChars } from "../../utils/common-util.js";
-import { filterSameEpisodeTitle, getBangumiDataForMatch, searchAnime } from "../dandan-api.js";
+import { filterEpisodesByTitle, filterSameEpisodeTitle, getBangumiDataForMatch, searchAnime } from "../dandan-api.js";
+import { createPhaseTimer, markStepActive } from "../../utils/pipeline-trace.js";
 
 // =====================
 // FongMi 弹幕接口适配
@@ -217,24 +218,23 @@ function buildFongmiSearchKeywords(name) {
  */
 function buildFongmiApiBase(req) {
   const reqUrl = new URL(req.url);
-  const path = reqUrl.pathname.replace(/\/+$/, "");
-  const apiMarker = "/api/v2/";
-  const danmakuMarker = "/danmaku";
+  const path = reqUrl.pathname.replace(/\/{2,}/g, "/");
+  const parts = path.split("/").filter(Boolean);
+  const firstPart = parts[0] || "";
+  const isExplicitToken = !!firstPart && (
+    firstPart === globals.token ||
+    (!!globals.adminToken && firstPart === globals.adminToken)
+  );
+  const tokenPrefix = isExplicitToken ? `/${firstPart}` : "";
 
-  let prefix = "";
-  const apiMarkerIndex = path.indexOf(apiMarker);
-  if (apiMarkerIndex >= 0) {
-    prefix = path.slice(0, apiMarkerIndex);
-  } else {
-    const danmakuIndex = path.indexOf(danmakuMarker);
-    if (danmakuIndex >= 0) {
-      prefix = path.slice(0, danmakuIndex);
-    } else {
-      prefix = path;
-    }
-  }
+  let routePath = isExplicitToken
+    ? `/${parts.slice(1).join("/")}`
+    : path;
+  routePath = routePath.replace(/\/+$/, "");
+  routePath = routePath.replace(/\/api\/v2\/fongmi\/danmaku$/, "");
+  routePath = routePath.replace(/\/danmaku$/, "");
 
-  return `${reqUrl.origin}${prefix}`;
+  return `${reqUrl.origin}${tokenPrefix}${routePath}`;
 }
 
 /**
@@ -362,7 +362,7 @@ function buildFongmiDanmakuItems(animes, detailStore, apiBase) {
 
     let episodes = bangumiData.bangumi.episodes;
     if (globals.enableAnimeEpisodeFilter) {
-      episodes = episodes.filter(item => !globals.episodeTitleFilter.test(item.episodeTitle));
+      episodes = filterEpisodesByTitle(episodes);
     }
     episodes = filterSameEpisodeTitle(episodes);
 
@@ -388,18 +388,24 @@ function buildFongmiDanmakuItems(animes, detailStore, apiBase) {
  * @returns {Promise<Response>} 弹幕候选响应
  */
 export async function getFongmiDanmaku(url, req) {
+  const phase = createPhaseTimer();
+  markStepActive('弹幕·参数解析');
   let { name, episode } = await parseFongmiRequestParams(url, req);
+
+  phase('弹幕·参数解析', {
+    status: name ? 'ok' : 'empty',
+    reason: name ? undefined : '缺少剧名参数，无法检索',
+    inputs: { keyword: name, episode },
+    outputs: { candidateKeywords: buildFongmiSearchKeywords(name || '') },
+  });
 
   if (!name) {
     return jsonResponse([], 200);
   }
-  // 使用剧名映射表转换剧名
-  if (globals.titleMappingTable && globals.titleMappingTable.size > 0) {
-    const mappedTitle = globals.titleMappingTable.get(name);
-    if (mappedTitle) {
-      log("info", `[system] [fongmi] Title mapped from original: ${name} to: ${mappedTitle}`);
-      name = mappedTitle;
-    }
+  const mappedTitle = globals.resolveTitleMapping(name);
+  if (mappedTitle) {
+    log("info", `[system] [fongmi] Title mapped from original: ${name} to: ${mappedTitle}`);
+    name = mappedTitle;
   }
   const searchUrl = new URL(url.toString());
   const detailStore = new Map();
@@ -424,6 +430,14 @@ export async function getFongmiDanmaku(url, req) {
     return jsonResponse([], 200);
   }
 
+  markStepActive('弹幕·候选检索');
+  phase('弹幕·候选检索', {
+    status: animes.length === 0 ? 'empty' : 'ok',
+    reason: animes.length === 0 ? '按剧名与回退关键词均未检索到剧集' : undefined,
+    inputs: { keywords, episode },
+    outputs: { animeCount: animes.length },
+  });
+
   const apiBase = buildFongmiApiBase(req);
   const candidates = buildFongmiDanmakuItems(animes, detailStore, apiBase)
     .map(item => ({
@@ -445,7 +459,15 @@ export async function getFongmiDanmaku(url, req) {
   }
 
   log("info", `[system] [fongmi] name=${name}, episode=${episode}, candidates=${items.length}`);
+  markStepActive('弹幕·候选评分');
+  phase('弹幕·候选评分', {
+    status: items.length === 0 ? 'empty' : 'ok',
+    reason: items.length === 0 ? '候选剧集均无可用的弹幕地址' : undefined,
+    inputs: { episode, candidateCount: candidates.length },
+    // 该数量是可选弹幕地址数，不是弹幕条数，用候选字段名避免诊断按条数表述
+    outputs: { 候选地址数: items.length, topScore: candidates[0]?.score },
+  });
   return jsonResponse(items, 200);
 }
 
-export { extractFongmiEpisodeNumber, extractFongmiSeasonNumber, scoreFongmiEpisodeMatch };
+export { buildFongmiApiBase, extractFongmiEpisodeNumber, extractFongmiSeasonNumber, scoreFongmiEpisodeMatch };
